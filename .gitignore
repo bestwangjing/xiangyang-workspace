@@ -54,7 +54,10 @@ design/
 !INSTALL-PROMPT.md
 /frontend/wechat-articles-cache.ts
 
-# Public documentation screenshots are captured on a fresh, empty instance.
+# Public documentation screenshots use an isolated instance with sample data.
 docs/screenshots/*
 !docs/screenshots/home.png
+!docs/screenshots/creation.png
 !docs/screenshots/wechat-management.png
+!docs/screenshots/wechat-revision.png
+!docs/screenshots/wechat-preview.png
