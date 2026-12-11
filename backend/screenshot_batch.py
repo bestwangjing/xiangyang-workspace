@@ -77,7 +77,7 @@ def checkpoint(job_id,id,state,stage,result=None,seconds=None):
         c.execute('INSERT INTO screenshot_batch_items VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id,evidence_id) DO UPDATE SET state=excluded.state,stage=excluded.stage,result=excluded.result,seconds=excluded.seconds,updated_at=excluded.updated_at',
                   (job_id,id,state,stage,db.dump(result) if result else None,seconds,db.now()))
 
-def extract(parsed,platform,config,job_id,selected_post=False):
+def extract(parsed,platform,config,job_id,selected_post=False,evidence_id=None):
     blocks=parsed.get('blocks',[])
     if not blocks: raise ValueError('图片中未识别到清晰文字，请换用清晰后台截图')
     identity_rule=('用户已经明确选定单篇作品。只提取截图中可辨认的作品指标，不判断属于哪篇作品；不要求截图出现标题，title_indices可以为空。账号总粉丝和账号作品数不要当作单篇指标。'
@@ -91,7 +91,7 @@ platform只依据明确的平台文字/UI线索，无标识填unknown，禁止�
 按坐标判断表格/卡片的数值归属；数字可能位于标签上方。label_index必须对应正确指标标签，value_index对应其数值，value_text逐字复制数值原文，不要做单位换算。关联关系confidence<0.95不提取。OCR原始confidence在85至100且数值清晰、坐标唯一对应时可提取，不要把OCR置信度直接当关系置信度。遗漏或模糊填空，不强行识别。
 资料：'''+db.dump(dict(selected_platform=platform,blocks=[dict(index=i,**b) for i,b in enumerate(blocks)]))
     from .reports import parse_json
-    answer=parse_json(models.generate_text(config,prompt,job_id)['text'])
+    answer=parse_json(models.generate_text(config,prompt,job_id,persistent=True,recovery_key='screenshot:'+str(evidence_id or 'unknown'))['text'])
     if not isinstance(answer,dict) or not isinstance(answer.get('records'),list): raise ValueError('识别结果格式不完整，请重试')
     if not selected_post and answer.get('platform') not in ['unknown',platform]: raise ValueError('截图平台与所选平台不一致，请重新选择平台')
     return answer
@@ -235,7 +235,7 @@ def run_batch(job_id,payload):
                 selected_post=bool(payload.get('publication_id'))
                 proposal=db.load(old['proposal']) if old else None
                 if not proposal or selected_post and not any(row.get('metrics') for row in proposal.get('records',[])):
-                    proposal=extract(parsed,payload['platform'],payload['config_version_id'],job_id,selected_post)
+                    proposal=extract(parsed,payload['platform'],payload['config_version_id'],job_id,selected_post,id)
                 models.check_cancellation(job_id)
                 with db.connect() as c:
                     c.execute('INSERT INTO screenshot_updates VALUES(?,?,?,NULL,?) ON CONFLICT(evidence_id) DO UPDATE SET proposal=excluded.proposal,updated_at=excluded.updated_at WHERE screenshot_updates.outcome IS NULL',(id,payload['platform'],db.dump(proposal),db.now()))

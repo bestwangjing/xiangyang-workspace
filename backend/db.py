@@ -11,6 +11,8 @@ from pathlib import Path
 # runnable on machines without a D: drive. start-workspace.ps1 sets the env var
 # from .data-root.local when a machine-specific location is needed.
 ROOT = Path(os.environ.get('XIANGYANG_DATA_ROOT') or os.path.join(os.environ.get('LOCALAPPDATA', str(Path.home())), 'XiangyangWorkspace'))
+MODEL_JOB_TYPES = ('review', 'plan', 'topics', 'experience', 'model_test', 'trend_relevance',
+                   'screenshot_batch', 'wechat_write', 'wechat_images')
 
 def now(): return datetime.now(timezone.utc).isoformat()
 def uid(): return str(uuid.uuid4())
@@ -24,6 +26,9 @@ CREATE TABLE IF NOT EXISTS trend_relevance(snapshot_id TEXT NOT NULL,context_has
 CREATE TABLE IF NOT EXISTS provider_validation(credential_ref TEXT PRIMARY KEY,status TEXT NOT NULL,error TEXT,checked_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY, platform TEXT UNIQUE NOT NULL, nickname TEXT NOT NULL, platform_account_id TEXT, homepage TEXT, sec_uid TEXT);
+CREATE TABLE IF NOT EXISTS wechat_articles(app_msg_id TEXT PRIMARY KEY, title TEXT NOT NULL, digest TEXT, url TEXT NOT NULL, cover_url TEXT, published_at TEXT NOT NULL, collected_at TEXT NOT NULL, source TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS wechat_drafts(id TEXT PRIMARY KEY, insight_id TEXT UNIQUE NOT NULL, source TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0, assets TEXT NOT NULL DEFAULT '{}', delivery TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS wechat_draft_revisions(draft_id TEXT NOT NULL REFERENCES wechat_drafts(id), revision INTEGER NOT NULL, article TEXT NOT NULL, feedback TEXT NOT NULL, job_id TEXT UNIQUE NOT NULL REFERENCES jobs(id), created_at TEXT NOT NULL, PRIMARY KEY(draft_id,revision));
 CREATE TABLE IF NOT EXISTS profile_versions(version INTEGER PRIMARY KEY, payload TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS rule_versions(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, version INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(kind,version));
 CREATE TABLE IF NOT EXISTS workspace_settings(id INTEGER PRIMARY KEY CHECK(id=1), profile_version INTEGER REFERENCES profile_versions(version), topic_version INTEGER NOT NULL, review_version INTEGER NOT NULL);
@@ -34,6 +39,13 @@ CREATE TABLE IF NOT EXISTS media_assets(id TEXT PRIMARY KEY, content_id TEXT REF
 CREATE TABLE IF NOT EXISTS scans(id TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, type TEXT NOT NULL, request_key TEXT UNIQUE NOT NULL, payload_hash TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL, result TEXT, error TEXT, attempts INTEGER NOT NULL DEFAULT 0, config_version_id TEXT, active_revision INTEGER, next_retry_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS job_progress(job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, phase TEXT NOT NULL, percent INTEGER NOT NULL, message TEXT NOT NULL, started_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL, estimated_total_seconds INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS job_model_calls(job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, call_key TEXT NOT NULL, thread_id TEXT, turn_id TEXT, persistent INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL, text TEXT, model TEXT, error TEXT, artifacts TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(job_id,call_key));
+CREATE INDEX IF NOT EXISTS job_model_calls_state ON job_model_calls(state,updated_at);
+CREATE TABLE IF NOT EXISTS agent_runs(id TEXT PRIMARY KEY, job_id TEXT UNIQUE NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, kind TEXT NOT NULL, state TEXT NOT NULL, thread_id TEXT, model TEXT, current_phase TEXT NOT NULL, config_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS agent_steps(id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE, ordinal INTEGER NOT NULL, phase TEXT NOT NULL, status TEXT NOT NULL, prompt_hash TEXT, summary TEXT, payload_json TEXT NOT NULL, started_at TEXT NOT NULL, completed_at TEXT, UNIQUE(run_id,ordinal));
+CREATE TABLE IF NOT EXISTS agent_artifacts(id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE, step_id TEXT REFERENCES agent_steps(id) ON DELETE SET NULL, kind TEXT NOT NULL, page_index INTEGER, relative_path TEXT NOT NULL, sha256 TEXT NOT NULL, metadata_json TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS agent_steps_run ON agent_steps(run_id,ordinal);
+CREATE INDEX IF NOT EXISTS agent_artifacts_run ON agent_artifacts(run_id,page_index);
 CREATE TABLE IF NOT EXISTS sync_items(job_id TEXT REFERENCES jobs(id), note_id TEXT NOT NULL, state TEXT NOT NULL, result TEXT, PRIMARY KEY(job_id,note_id));
 CREATE TABLE IF NOT EXISTS evidence(id TEXT PRIMARY KEY, kind TEXT NOT NULL, relative_path TEXT UNIQUE NOT NULL, sha256 TEXT UNIQUE NOT NULL, captured_at TEXT, received_at TEXT NOT NULL, ocr_json TEXT, parser_json TEXT, inbox_cleared_at TEXT);
 CREATE TABLE IF NOT EXISTS publications(id TEXT PRIMARY KEY, content_id TEXT REFERENCES contents(id), account_id TEXT NOT NULL REFERENCES accounts(id), platform TEXT NOT NULL, platform_post_id TEXT, canonical_url TEXT, status TEXT NOT NULL, title_override TEXT, cover_url TEXT, platform_kind TEXT, published_local_date TEXT, published_at TEXT, published_precision TEXT NOT NULL DEFAULT 'unknown', published_time_status TEXT NOT NULL DEFAULT 'unknown', published_evidence_id TEXT REFERENCES evidence(id), version INTEGER NOT NULL DEFAULT 1, UNIQUE(platform,platform_post_id));
@@ -75,7 +87,7 @@ CREATE TABLE IF NOT EXISTS upload_sessions(id TEXT PRIMARY KEY, token_hash TEXT 
 CREATE TABLE IF NOT EXISTS audit_events(id TEXT PRIMARY KEY, action TEXT NOT NULL, object_id TEXT, created_at TEXT NOT NULL);
 '''
 
-PROFILE = dict(xiaohongshu_name='一路向阳的AI', douyin_name='一路向阳的AI', position='AI 实战、职场提效、产品实践', audience='希望将 AI 用到真实工作中的职场人', promise='分享经过实践的 AI 工作方法', primary_goal='涨粉', secondary_goal='个人品牌', formats=['image_post','video'], weekly_target=3, style='真实、具体、有过程', avoid='夸大效果、缺少证据的结论')
+PROFILE = dict(xiaohongshu_name='小红书账号', douyin_name='抖音账号', position='请填写内容定位', audience='请填写目标读者', promise='', primary_goal='涨粉', secondary_goal='个人品牌', formats=['image_post','video'], weekly_target=3, style='', avoid='夸大效果、缺少证据的结论')
 TOPIC = dict(keywords=['AI','Codex','WorkBuddy','Agent','Skills'], exclusions=[], weights={'用户需求':20,'定位与受众':20,'涨粉潜力':15,'品牌积累':15,'变现潜力':15,'差异化':10,'制作可行性':5}, platforms=['douyin','xiaohongshu','zhihu','bilibili'])
 REVIEW = dict(min_observation=3, min_sample=5, compare_same_platform=True, compare_same_format=True, separate_paid=True)
 
@@ -119,6 +131,10 @@ def initialize():
             if broken: raise RuntimeError('作品表迁移后外键检查失败，已中止：' + str(broken[:3]))
             c.execute('INSERT OR IGNORE INTO schema_migrations VALUES(5,?)',(now(),))
         c.execute('INSERT OR IGNORE INTO schema_migrations VALUES(1,?)',(now(),))
+        c.execute('INSERT OR IGNORE INTO schema_migrations VALUES(6,?)',(now(),))
+        if 'artifacts' not in {row['name'] for row in c.execute('PRAGMA table_info(job_model_calls)')}:
+            c.execute('ALTER TABLE job_model_calls ADD COLUMN artifacts TEXT')
+        c.execute('INSERT OR IGNORE INTO schema_migrations VALUES(7,?)',(now(),))
         if not c.execute('SELECT 1 FROM workspace_settings').fetchone():
             c.execute('INSERT INTO profile_versions VALUES(1,?,?)',(dump(PROFILE),now()))
             for kind, value in [('topic',TOPIC),('review',REVIEW)]:
@@ -130,7 +146,9 @@ def initialize():
             c.execute("INSERT INTO model_config_versions VALUES('codex-v1','codex',1,NULL,NULL,NULL,'{}',?)",(now(),))
             c.execute("INSERT INTO active_model VALUES(1,'codex-v1',1)")
         # Never automatically repeat an inference that might still exist upstream.
-        c.execute("UPDATE jobs SET state=CASE WHEN type IN ('review','plan','topics','experience','model_test','trend_relevance','screenshot_batch') THEN 'recovery_required' ELSE 'interrupted' END, updated_at=? WHERE state IN ('running','cancelling')",(now(),))
+        marks = ','.join('?' for _ in MODEL_JOB_TYPES)
+        c.execute(f"UPDATE jobs SET state=CASE WHEN type IN ({marks}) THEN 'recovery_required' ELSE 'interrupted' END, updated_at=? WHERE state IN ('running','cancelling')",(*MODEL_JOB_TYPES,now()))
+        c.execute('INSERT OR IGNORE INTO schema_migrations VALUES(8,?)',(now(),))
     marker.touch(exist_ok=True)
 
 @contextmanager

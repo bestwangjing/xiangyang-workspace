@@ -36,18 +36,23 @@ def test_post_review_import_requires_screenshot_and_locks_after_completion(clien
     with patch('backend.models.generate_text',side_effect=[
         dict(text=db.dump(evidence_context),model='test',thread_id='review-thread'),
         dict(text=db.dump(model_report),model='test',thread_id='review-thread'),
+        dict(text=db.dump(model_report),model='test',thread_id='review-thread'),
     ]) as generation:
         result=reports.generate(job['id'],'review',payload)
-    assert generation.call_count==2
+    assert generation.call_count==3
     assert generation.call_args_list[0].kwargs['persistent'] is True
     assert generation.call_args_list[0].kwargs['thread_id'] is None
     assert generation.call_args_list[1].kwargs['thread_id']=='review-thread'
+    assert generation.call_args_list[2].kwargs['thread_id']=='review-thread'
     library=client.get('/api/post-reviews').json()
     assert library[0]['review_status']=='reviewed' and library[0]['review_id']==result['id']
     assert client.post('/api/post-reviews/'+post['id']+'/start',json={}).status_code==400
     detail=client.get('/api/post-reviews/'+post['id']+'/report').json()
     assert detail['report_json']['score']==76 and detail['publication']['title']=='待复盘优秀帖子'
     assert detail['metadata']['sdk_thread_id']=='review-thread'
+    assert detail['metadata']['agent_version']=='3.0'
+    visible=next(item for item in client.get('/api/jobs').json() if item['id']==job['id'])
+    assert [step['phase'] for step in visible['agent']['steps']]==['evidence','diagnosis','audit']
 
 
 def test_review_merges_metric_sources_and_includes_non_metric_bound_images(client):

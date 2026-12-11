@@ -2,6 +2,7 @@
 from unittest.mock import patch
 from backend import db, providers, worker
 from backend import platform_posts as pp
+from backend import wechat_articles as wa
 from test_workspace import client, make_publication
 from test_homepage import save_profile, configure_tikhub, login_douyin, SEC_UID, XHS_URL, DY_URL
 
@@ -30,6 +31,7 @@ def fake_posts_request(secret, path, params):
         return {'code': 0, 'success': True, 'msg': '成功', 'data': {'notes': XHS_NOTES, 'has_more': True}}
     if path == '/douyin/app/v3/fetch_user_post_videos':
         assert params['sec_user_id'] == SEC_UID
+        assert params == {'sec_user_id': SEC_UID, 'max_cursor': 0, 'count': 20}
         return {'aweme_list': DY_AWEMES, 'has_more': False, 'max_cursor': 99}
     raise AssertionError('unexpected ' + path)
 
@@ -94,6 +96,25 @@ def test_sync_is_idempotent_per_job_and_incremental_across_jobs(client):
     with db.connect() as c:
         assert c.execute('SELECT count(*) FROM publications').fetchone()[0] == 5, '增量同步复用已有作品行'
         assert c.execute('SELECT count(*) FROM metric_snapshots').fetchone()[0] == 10, '新一次同步记录新的观测'
+
+
+def test_sync_marks_recent_homepage_count_mismatch_as_partial(client):
+    worker.worker.stop()
+    assert save_profile(client, xiaohongshu_homepage=XHS_URL).status_code == 200
+    with db.connect() as c:
+        account = db.one(c, "SELECT id FROM accounts WHERE platform='xiaohongshu'")
+        snapshot_id = db.uid()
+        c.execute('INSERT INTO metric_snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                  (snapshot_id, None, account['id'], None, 'homepage_api', db.now(), None, None, 'cumulative', 'recent-home-count', db.now()))
+        c.execute('INSERT INTO metric_values VALUES(?,?,?,?,0)', (snapshot_id, 'published_count', 5, 'count'))
+    with patch.object(pp, 'provider_secret', return_value='test-key'), patch.object(pp, '_request', side_effect=fake_posts_request):
+        result = pp.run_posts_fetch('job-count-mismatch', dict(homepages={'xiaohongshu': XHS_URL}, sec_uid=None))
+    item = result['items'][0]
+    assert item['state'] == 'partial'
+    assert item['fetched_count'] == 3 and item['local_count'] == 3
+    assert item['platform_count'] == 5 and item['gap'] == 2
+    assert result['errors'][0]['code'] == 'count_mismatch'
+    assert '列表接口返回 3 篇' in item['message'] and '主页作品数 5 篇' in item['message']
 
 
 def test_sync_replaces_heic_cover_with_renderable_one(client):
@@ -174,3 +195,26 @@ def test_sync_without_any_source_raises(client):
             raise AssertionError('无账号来源应报错')
         except providers.ProviderError as exc:
             assert '没有可拉取的账号' in str(exc)
+
+
+def test_one_click_sync_reports_three_platforms_and_keeps_partial_results(client):
+    prepare(client)
+    with patch.object(pp, 'provider_secret', return_value='test-key'), \
+         patch.object(pp, '_request', side_effect=fake_posts_request), \
+         patch.object(wa, 'run_fetch', return_value={'saved': 10, 'pages': 1, 'has_more': False}):
+        result = pp.run_posts_fetch('three-platform-job', dict(homepages={'xiaohongshu': XHS_URL}, sec_uid=SEC_UID,
+                                                              wechat_username='gh_example'))
+    assert [item['note_id'] for item in result['items']] == ['xiaohongshu', 'douyin', 'wechat']
+    assert all(item['state'] == 'completed' for item in result['items'])
+
+    def failing_xhs(secret, path, params):
+        if path.startswith('/xiaohongshu'):
+            raise providers.ProviderError('小红书接口暂不可用')
+        return fake_posts_request(secret, path, params)
+    with patch.object(pp, 'provider_secret', return_value='test-key'), \
+         patch.object(pp, '_request', side_effect=failing_xhs), \
+         patch.object(wa, 'run_fetch', return_value={'saved': 10, 'pages': 1, 'has_more': False}):
+        partial = pp.run_posts_fetch('three-platform-partial', dict(homepages={'xiaohongshu': XHS_URL}, sec_uid=SEC_UID,
+                                                                  wechat_username='gh_example'))
+    assert [item['state'] for item in partial['items']] == ['failed', 'completed', 'completed']
+    assert partial['errors'][0]['platform'] == 'xiaohongshu'

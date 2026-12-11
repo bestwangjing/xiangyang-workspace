@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import io
+import re
 import secrets
 import sqlite3
 from contextlib import asynccontextmanager
@@ -13,7 +14,7 @@ from fastapi.responses import JSONResponse, FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 from PIL import Image
-from . import db
+from . import db, local_config
 
 SESSION=secrets.token_urlsafe(32)
 WEB=Path(__file__).resolve().parent.parent/'web-dist'
@@ -33,7 +34,7 @@ async def lifespan(app):
     from .remote_upload import tunnel
     tunnel.stop()
 
-app=FastAPI(title='向阳AI工作台',lifespan=lifespan,docs_url=None,redoc_url=None)
+app=FastAPI(title='向阳AI工作台 V3.0',version='3.0',lifespan=lifespan,docs_url=None,redoc_url=None)
 
 @app.middleware('http')
 async def local_security(request:Request,call_next):
@@ -43,6 +44,10 @@ async def local_security(request:Request,call_next):
         if request.url.path=='/api/updates/screenshots':
             length=request.headers.get('content-length','0')
             if not length.isdigit() or int(length)>21*1024*1024: return JSONResponse({'message':'截图请求超过大小上限'},413)
+        if request.method=='PUT' and request.url.path.startswith('/api/wechat/manage/drafts/') and '/images/' in request.url.path:
+            length=request.headers.get('content-length','')
+            if not length.isdigit() or int(length)>13*1024*1024:
+                return JSONResponse({'message':'配图上传请求超过大小上限'},413)
         origin=request.headers.get('origin')
         if origin and urlparse(origin).netloc!=request.headers.get('host'): return JSONResponse({'message':'来源不匹配'},403)
         if request.url.path!='/api/session' and not hmac.compare_digest(request.cookies.get('xy_session',''),SESSION): return JSONResponse({'message':'会话已失效，请刷新页面'},401)
@@ -63,14 +68,14 @@ async def storage_error(request,exc): return JSONResponse(dict(code='storage_err
 
 @app.get('/api/session')
 def session():
-    r=JSONResponse(dict(csrf=SESSION,app='xiangyang-workspace'))
+    r=JSONResponse(dict(csrf=SESSION,app='xiangyang-workspace',version='3.0'))
     r.set_cookie('xy_session',SESSION,httponly=True,samesite='strict')
     return r
 
 @app.get('/api/health')
 def health():
     with db.connect() as c: c.execute('SELECT 1').fetchone()
-    return dict(ok=True,app='xiangyang-workspace',database=str(db.path()))
+    return dict(ok=True,app='xiangyang-workspace',version='3.0',database=str(db.path()))
 
 @app.get('/api/storage')
 def storage():
@@ -84,6 +89,7 @@ def profile():
     with db.connect() as c:
         result=db.snapshot(c)
         result['homepages']={a['platform']:a['homepage'] for a in db.rows(c,'SELECT platform,homepage FROM accounts')}
+        result['wechat_account']=db.one(c,"SELECT nickname,platform_account_id FROM accounts WHERE platform='wechat'")
         return result
 
 class ProfileInput(BaseModel):
@@ -93,6 +99,8 @@ class ProfileInput(BaseModel):
     douyin_name:str=Field(min_length=1,max_length=80)
     xiaohongshu_homepage:str=Field(default='',max_length=300)
     douyin_homepage:str=Field(default='',max_length=300)
+    wechat_name:str|None=Field(default=None,max_length=80)
+    wechat_original_id:str|None=Field(default=None,max_length=96)
     position:str=Field(min_length=1,max_length=600)
     audience:str=Field(min_length=1,max_length=600)
     promise:str=Field(default='',max_length=600)
@@ -120,11 +128,13 @@ class ProfileInput(BaseModel):
             from .homepage_metrics import parse_homepage,PLATFORM_NAMES
             parsed=parse_homepage(dy_link)
             if parsed['platform']!='douyin': raise ValueError(PLATFORM_NAMES['douyin']+'账号应填写'+PLATFORM_NAMES['douyin']+'个人主页链接（www.douyin.com/user/… 或手机 App 分享主页得到的 v.douyin.com 短链）')
+        if self.wechat_original_id and not re.fullmatch(r'gh_[a-zA-Z0-9_]+',self.wechat_original_id.strip()):
+            raise ValueError('请填写 gh_ 开头的公众号原始 ID')
         return self
 
 @app.put('/api/profile')
 def save_profile(value:ProfileInput):
-    payload=value.model_dump(exclude={'expected_profile_version','expected_topic_rule_version','keywords','exclusions','xiaohongshu_homepage','douyin_homepage'})
+    payload=value.model_dump(exclude={'expected_profile_version','expected_topic_rule_version','keywords','exclusions','xiaohongshu_homepage','douyin_homepage','wechat_name','wechat_original_id'})
     with db.connect() as c:
         c.execute('BEGIN IMMEDIATE')
         old=db.snapshot(c)
@@ -149,9 +159,22 @@ def save_profile(value:ProfileInput):
             from .homepage_metrics import parse_homepage
             dy_homepage=parse_homepage(dy_homepage)['url']
         c.execute("UPDATE accounts SET homepage=? WHERE platform='douyin'",(dy_homepage,))
+        wechat=db.one(c,"SELECT id,nickname,platform_account_id FROM accounts WHERE platform='wechat'")
+        if value.wechat_name is not None or value.wechat_original_id is not None:
+            name=(value.wechat_name.strip() if value.wechat_name is not None else (wechat or {}).get('nickname')) or '微信公众号'
+            original_id=(value.wechat_original_id.strip() or None) if value.wechat_original_id is not None else (wechat or {}).get('platform_account_id')
+            if wechat and wechat['platform_account_id'] and original_id!=wechat['platform_account_id']:
+                historical=db.one(c,'SELECT 1 FROM wechat_articles LIMIT 1') or db.one(c,'SELECT 1 FROM metric_snapshots WHERE account_id=? LIMIT 1',(wechat['id'],))
+                if historical:
+                    fail('当前公众号已有数据。切换账号请使用独立的数据目录。',409)
+            if original_id!=(wechat or {}).get('platform_account_id') and db.one(c,"SELECT 1 FROM jobs WHERE type IN ('posts_fetch','wechat_articles_fetch') AND state IN ('queued','running') LIMIT 1"):
+                fail('请等待正在运行的列表同步结束后再修改公众号。',409)
+            if wechat or original_id or name!='微信公众号':
+                c.execute("INSERT INTO accounts(id,platform,nickname,platform_account_id) VALUES(?,'wechat',?,?) ON CONFLICT(platform) DO UPDATE SET nickname=excluded.nickname,platform_account_id=excluded.platform_account_id",(db.uid(),name,original_id))
         db.audit(c,'profile_saved',str(version))
         result=db.snapshot(c)
         result['homepages']={a['platform']:a['homepage'] for a in db.rows(c,'SELECT platform,homepage FROM accounts')}
+        result['wechat_account']=db.one(c,"SELECT nickname,platform_account_id FROM accounts WHERE platform='wechat'")
         return result
 
 @app.get('/api/rules/{kind}')
@@ -316,11 +339,25 @@ def dashboard(days:int=15):
             a['points']=[dict(local_date=k,value=v) for k,v in sorted(daily.items())]
         report=db.one(c,"SELECT report_json,created_at FROM review_reports WHERE kind='account' ORDER BY created_at DESC LIMIT 1")
         analysis=dict(**db.load(report['report_json']),created_at=report['created_at']) if report else None
-        return dict(accounts=accounts,start=str(start),end=str(end),profile=db.snapshot(c),analysis=analysis,local_contents=c.execute('SELECT count(*) FROM contents').fetchone()[0])
+        return dict(accounts=accounts,start=str(start),end=str(end),profile=db.snapshot(c),analysis=analysis,
+                    presentation_trend=local_config.value('XIANGYANG_PRESENTATION_TRENDS')=='1',
+                    local_contents=c.execute('SELECT count(*) FROM contents').fetchone()[0])
+
+@app.get('/api/wechat/articles')
+def wechat_articles(limit:int=7):
+    if limit not in (7,10,200): fail('文章数量仅支持 7、10 或 200')
+    with db.connect() as c:
+        items=db.rows(c,'SELECT app_msg_id,title,digest,url,cover_url,published_at,collected_at,source FROM wechat_articles ORDER BY published_at DESC LIMIT ?',(limit,))
+        return dict(items=items,updated_at=max((item['collected_at'] for item in items),default=None))
+
+@app.post('/api/wechat/articles/refresh')
+def refresh_wechat_articles():
+    from .wechat_articles import enqueue_refresh
+    return enqueue_refresh()
 
 @app.get('/api/jobs')
 def jobs():
-    from . import job_progress
+    from . import job_progress,agent_runtime
     from .worker import GENERATIONS
     with db.connect() as c:
         result=db.rows(c,'SELECT id,type,state,result,error,attempts,next_retry_at,created_at,updated_at,payload FROM jobs ORDER BY created_at DESC LIMIT 50')
@@ -337,8 +374,9 @@ def jobs():
             if item['type']=='screenshot_batch':
                 from .screenshot_batch import progress
                 item['progress']=progress(c,item['id'])
-            elif item['type'] in GENERATIONS:
+            elif item['type'] in GENERATIONS or item['type']=='wechat_send':
                 item['progress']=job_progress.view(c,item)
+            item['agent']=agent_runtime.view_for_job(c,item['id'])
         return result
 
 @app.post('/api/jobs/{job_id}/retry')
@@ -373,7 +411,7 @@ def cancel_job(job_id:str):
         job=db.one(c,'SELECT * FROM jobs WHERE id=?',(job_id,))
         if not job: fail('任务不存在',404)
         if job['state'] in ['queued','waiting_auth','waiting_quota','blocked_config','needs_model_selection']: state='cancelled'
-        elif job['state']=='running' and job['type'] in ['review','plan','topics','experience','model_test','trend_relevance','screenshot_batch']:state='cancelling'
+        elif job['state']=='running' and job['type'] in db.MODEL_JOB_TYPES:state='cancelling'
         else:fail('当前任务不支持直接取消；远端状态不明时请先核实',409)
         c.execute('UPDATE jobs SET state=?,updated_at=? WHERE id=?',(state,db.now(),job_id))
         db.audit(c,'cancel_requested',job_id)
@@ -414,6 +452,17 @@ def store_evidence(raw:bytes):
 @app.post('/api/updates/screenshots')
 async def upload(file:UploadFile=File(...)):
     return store_evidence(await file.read(20*1024*1024+1))
+
+@app.post('/api/wechat/fans/screenshot')
+async def upload_wechat_fans(file:UploadFile=File(...)):
+    from .providers import ocr, ProviderError
+    from .wechat_fans import save_screenshot_total
+    evidence = store_evidence(await file.read(20*1024*1024+1))
+    try:
+        parsed = ocr(evidence['id'])
+    except ProviderError as exc:
+        fail(str(exc), 502, 'wechat_ocr_failed')
+    return save_screenshot_total(evidence['id'], parsed)
 
 @app.post('/api/updates/screenshots/clear')
 def clear_screenshot_inbox():
@@ -505,5 +554,7 @@ app.include_router(douyin_login.router)
 app.include_router(platform_posts.router)
 app.include_router(post_detail.router)
 app.include_router(mobile.router)
+from . import wechat_management
+app.include_router(wechat_management.router)
 
 if WEB.exists(): app.mount('/',StaticFiles(directory=WEB,html=True),name='web')

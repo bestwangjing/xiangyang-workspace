@@ -40,7 +40,7 @@ def budgets():
     today=datetime.now(timezone(timedelta(hours=8))).date().isoformat()
     with db.connect() as c:
         result=[]
-        for provider in ['redfox','tencent-ocr','tikhub']:
+        for provider in ['redfox','tencent-ocr','tikhub','wechat-image']:
             row=db.one(c,'SELECT daily_call_limit FROM provider_budgets WHERE provider=?',(provider,))
             used=c.execute('SELECT count(*) FROM provider_calls WHERE provider=? AND local_day=?',(provider,today)).fetchone()[0]
             result.append(dict(provider=provider,daily_call_limit=row['daily_call_limit'] if row else 50,used=used,day=today,cost=None))
@@ -49,7 +49,7 @@ def budgets():
 @router.put('/provider-budgets/{provider}')
 def save_budget(provider:str,value:dict):
     limit=value.get('daily_call_limit')
-    if provider not in ['redfox','tencent-ocr','tikhub'] or type(limit) is not int or not 0<=limit<=10000:raise ValueError('每日调用上限必须是0至10000的整数')
+    if provider not in ['redfox','tencent-ocr','tikhub','wechat-image'] or type(limit) is not int or not 0<=limit<=10000:raise ValueError('每日调用上限必须是0至10000的整数')
     with db.connect() as c:c.execute('INSERT INTO provider_budgets VALUES(?,?) ON CONFLICT(provider) DO UPDATE SET daily_call_limit=excluded.daily_call_limit',(provider,limit))
     return dict(ok=True)
 

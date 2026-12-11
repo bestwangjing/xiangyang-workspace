@@ -7,7 +7,7 @@ Metric values land in the same snapshot store as screenshot updates (source='pla
 from datetime import datetime, timezone, timedelta
 import httpx
 from fastapi import APIRouter
-from . import db, sync
+from . import db, sync, job_progress
 from .homepage_metrics import _request, BASE, PLATFORM_NAMES, parse_homepage, resolve_douyin_sec_uid
 from .providers import provider_secret, ProviderError, reserve_call
 from .metrics import number as metric_number
@@ -15,6 +15,7 @@ from .metrics import number as metric_number
 router = APIRouter(prefix='/api')
 LOCAL_TZ = timezone(timedelta(hours=8))
 MAX_PAGES = 15
+COUNT_CHECK_MAX_AGE = timedelta(hours=6)
 
 
 def _post_request(secret, path, json_body):
@@ -56,12 +57,40 @@ def _renderable(urls):
     return (urls or [None])[0]
 
 
+def _recent_homepage_published_count(c, account_id):
+    """Return a recent homepage work count for consistency checks.
+
+    The profile count and the public post-list endpoint are different upstream
+    surfaces.  A fresh profile observation is useful as a warning signal, but
+    an old snapshot must not make a later sync look incomplete.
+    """
+    row = db.one(c, '''SELECT mv.value,ms.observed_at,ms.created_at
+        FROM metric_snapshots ms
+        JOIN metric_values mv ON mv.snapshot_id=ms.id
+        WHERE ms.account_id=? AND ms.source='homepage_api' AND mv.metric_key='published_count'
+        ORDER BY COALESCE(ms.observed_at,ms.created_at) DESC LIMIT 1''', (account_id,))
+    if not row:
+        return None
+    observed = row['observed_at'] or row['created_at']
+    try:
+        moment = datetime.fromisoformat(observed.replace('Z', '+00:00'))
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        age = datetime.now(timezone.utc) - moment.astimezone(timezone.utc)
+        if age < timedelta(minutes=-5) or age > COUNT_CHECK_MAX_AGE:
+            return None
+    except (TypeError, ValueError):
+        return None
+    value = float(row['value'])
+    return int(value) if value.is_integer() else value
+
+
 def _douyin_posts(secret, sec_uid):
     posts = []
     cursor = 0
     for _ in range(MAX_PAGES):
         reserve_call('tikhub', 'posts_douyin_page')
-        data = _request(secret, '/douyin/app/v3/fetch_user_post_videos', {'sec_user_id': sec_uid, 'max_cursor': cursor, 'count': 20, 'sort_type': 0})
+        data = _request(secret, '/douyin/app/v3/fetch_user_post_videos', {'sec_user_id': sec_uid, 'max_cursor': cursor, 'count': 20})
         awemes = (data or {}).get('aweme_list') or []
         for a in awemes:
             if not isinstance(a, dict) or not a.get('aweme_id'):
@@ -218,6 +247,7 @@ def run_posts_fetch(job_id, payload):
     secret = provider_secret('tikhub')
     items = []
     errors = []
+    wechat_username = payload.get('wechat_username')
     with db.connect() as c:
         accounts = {a['platform']: a for a in db.rows(c, 'SELECT * FROM accounts')}
         dy_homepage = accounts.get('douyin', {}).get('homepage')
@@ -226,19 +256,25 @@ def run_posts_fetch(job_id, payload):
     # Douyin works from either a QR-login sec_uid or the configured homepage link
     # (resolved via TikHub like homepage refresh does) — no login required.
     if not sec_uid and dy_homepage:
-        reserve_call('tikhub', 'posts_douyin_resolve')
-        sec_uid = resolve_douyin_sec_uid(secret, dy_homepage)
-        with db.connect() as c:
-            c.execute("UPDATE accounts SET sec_uid=?, platform_account_id=? WHERE platform='douyin'", (sec_uid, sec_uid))
+        try:
+            reserve_call('tikhub', 'posts_douyin_resolve')
+            sec_uid = resolve_douyin_sec_uid(secret, dy_homepage)
+            with db.connect() as c:
+                c.execute("UPDATE accounts SET sec_uid=?, platform_account_id=? WHERE platform='douyin'", (sec_uid, sec_uid))
+        except ProviderError as exc:
+            items.append(dict(note_id='douyin', state='failed', title='抖音帖子同步失败', message=str(exc)))
+            errors.append(dict(platform='douyin', message=str(exc)))
     plans = []
     if xhs_homepage:
         plans.append(('xiaohongshu', xhs_homepage))
     if sec_uid:
         plans.append(('douyin', sec_uid))
-    if not plans:
+    if not plans and not wechat_username and not errors:
         raise ProviderError('没有可拉取的账号：请先在账号画像中配置小红书或抖音的个人主页链接')
     for platform, identifier in plans:
         name = PLATFORM_NAMES[platform]
+        job_progress.update(job_id, 'fetching_posts', 12 if platform == 'xiaohongshu' else 42,
+                            '正在更新' + name + '作品列表')
         try:
             play_note = ''
             if platform == 'xiaohongshu':
@@ -262,12 +298,45 @@ def run_posts_fetch(job_id, payload):
                 account = accounts[platform]
                 for post in posts:
                     created += 1 if _upsert(c, job_id, account, post, observed) else 0
+                local_count = c.execute("SELECT COUNT(*) FROM publications WHERE platform=? AND status='published'", (platform,)).fetchone()[0]
+                platform_count = _recent_homepage_published_count(c, account['id'])
                 db.audit(c, 'posts_synced', platform)
-            items.append(dict(note_id=platform, state='completed', title=name + '帖子已同步', message=f'共 {len(posts)} 篇（新增 {created}）' + play_note))
+            if platform_count is not None and platform_count > len(posts):
+                gap = platform_count - len(posts)
+                message = (f'列表接口返回 {len(posts)} 篇，本地共 {local_count} 篇；'
+                           f'主页作品数 {platform_count} 篇，列表接口少 {gap} 篇。'
+                           '已保存接口返回内容，缺失项原因需等待平台接口同步或确认作品可见状态。' + play_note)
+                items.append(dict(note_id=platform, state='partial', title=name + '帖子同步不完整', message=message,
+                                  fetched_count=len(posts), local_count=local_count,
+                                  platform_count=platform_count, gap=gap))
+                errors.append(dict(platform=platform, code='count_mismatch', message=message))
+            else:
+                items.append(dict(note_id=platform, state='completed', title=name + '帖子已同步', message=f'共 {len(posts)} 篇（新增 {created}）' + play_note,
+                                  fetched_count=len(posts), local_count=local_count,
+                                  platform_count=platform_count, gap=0))
         except ProviderError as exc:
             items.append(dict(note_id=platform, state='failed', title=name + '帖子同步失败', message=str(exc)))
             errors.append(dict(platform=platform, message=str(exc)))
-    if errors and not any(x['state'] == 'completed' for x in items):
+    if wechat_username:
+        from .wechat_articles import run_fetch
+        job_progress.update(job_id, 'fetching_posts', 72, '正在更新微信公众号文章列表')
+        try:
+            refreshed = run_fetch(job_id, {'username': wechat_username})
+            with db.connect() as c:
+                local_count = c.execute('SELECT COUNT(*) FROM wechat_articles').fetchone()[0]
+            truncated = refreshed.get('has_more', False)
+            message = f"本次获取 {refreshed['saved']} 篇，本地共 {local_count} 篇"
+            if truncated:
+                message += '；达到本次翻页上限，仍有更早文章未同步'
+                errors.append(dict(platform='wechat', code='page_limit', message=message))
+            items.append(dict(note_id='wechat', state='partial' if truncated else 'completed',
+                              title='微信公众号文章已更新', message=message,
+                              fetched_count=refreshed['saved'], local_count=local_count))
+        except ProviderError as exc:
+            items.append(dict(note_id='wechat', state='failed', title='微信公众号文章更新失败', message=str(exc)))
+            errors.append(dict(platform='wechat', message=str(exc)))
+    job_progress.update(job_id, 'saving_posts', 95, '三平台列表更新结果已汇总')
+    if errors and not any(x['state'] in ('completed', 'partial') for x in items):
         raise ProviderError('；'.join(x['message'] for x in errors))
     return dict(items=items, errors=errors)
 
@@ -280,9 +349,12 @@ def sync_posts():
         xhs_homepage = db.one(c, "SELECT homepage FROM accounts WHERE platform='xiaohongshu'")['homepage']
         dy_homepage = db.one(c, "SELECT homepage FROM accounts WHERE platform='douyin'")['homepage']
         sec_uid = db.one(c, "SELECT sec_uid FROM accounts WHERE platform='douyin'")['sec_uid']
+        wechat = db.one(c, "SELECT platform_account_id FROM accounts WHERE platform='wechat'")
+        wechat_username = wechat['platform_account_id'] if wechat else None
     if not tikhub or not tikhub['credential_ref']:
         raise ValueError('请先在数据源设置中配置 TikHub')
-    if not xhs_homepage and not sec_uid and not dy_homepage:
-        raise ValueError('请先在账号画像与偏好中配置小红书或抖音的个人主页链接')
+    if not xhs_homepage and not sec_uid and not dy_homepage and not wechat_username:
+        raise ValueError('请先配置小红书、抖音或微信公众号的账号信息')
     minute = datetime.now(timezone(timedelta(hours=8))).strftime('%Y%m%d%H%M')
-    return enqueue('posts_fetch', dict(homepages={'xiaohongshu': xhs_homepage}, sec_uid=sec_uid), 'posts_sync:' + minute, exclusive=True)
+    return enqueue('posts_fetch', dict(homepages={'xiaohongshu': xhs_homepage}, sec_uid=sec_uid,
+                                      wechat_username=wechat_username), 'posts_sync_v3:' + minute, exclusive=True)

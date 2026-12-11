@@ -1,7 +1,11 @@
 import time
+from io import BytesIO
 from unittest.mock import patch, Mock
+from PIL import Image
 from backend import db, providers
 from backend import homepage_metrics as hm
+from backend import wechat_articles as wa
+from backend import wechat_fans as wf
 from test_workspace import client
 
 
@@ -14,6 +18,90 @@ def save_profile(client, **over):
 XHS_URL = 'https://www.xiaohongshu.com/user/profile/61b46d790000000010008153'
 DY_URL = 'https://www.douyin.com/user/MS4wLjABAAAANXSltcLCzDGmdNFI2Q_QixVTr67NiYzjKOIP5s03CAE'
 SEC_UID = 'MS4wLjABAAAAexample-sec-uid'
+
+
+def test_wechat_articles_returns_latest_seven_from_isolated_store(client):
+    with db.connect() as c:
+        for index in range(10):
+            c.execute('INSERT INTO wechat_articles VALUES(?,?,?,?,?,?,?,?)',
+                      (str(index), f'文章 {index}', None, f'https://mp.weixin.qq.com/s/{index}', None,
+                       f'2026-12-{index + 1:02d}T10:00:00+08:00', db.now(), 'test'))
+    response = client.get('/api/wechat/articles')
+    assert response.status_code == 200
+    items = response.json()['items']
+    assert len(items) == 7
+    assert [item['app_msg_id'] for item in items] == [str(i) for i in range(9, 2, -1)]
+    assert client.get('/api/wechat/articles?limit=8').status_code == 400
+
+
+def test_wechat_article_refresh_validates_account_and_upserts(client):
+    base = {'app_msg_id': 2247485270, 'title': '真实文章', 'digest': '摘要',
+            'url': 'https://mp.weixin.qq.com/s?__biz=known&mid=2247485270',
+            'cover': 'https://mmbiz.qpic.cn/example/640', 'create_time': 1796390915}
+    with patch.object(wa, 'reserve_call'), patch.object(wa, 'provider_secret', return_value='test'), \
+         patch.object(wa.httpx, 'post', return_value=Mock(status_code=200, json=Mock(return_value={'code': 200, 'data': {'articles': [base, base]}}))):
+        assert wa.run_fetch('test-job', {'username': 'gh_example'})['saved'] == 1
+    with db.connect() as c:
+        assert c.execute('SELECT count(*) FROM wechat_articles').fetchone()[0] == 1
+        assert c.execute('SELECT title FROM wechat_articles').fetchone()[0] == '真实文章'
+    changed = {**base, 'title': '错误账号', 'url': 'https://mp.weixin.qq.com/s?__biz=other&mid=2247485270'}
+    with patch.object(wa, 'reserve_call'), patch.object(wa, 'provider_secret', return_value='test'), \
+         patch.object(wa.httpx, 'post', return_value=Mock(status_code=200, json=Mock(return_value={'code': 200, 'data': {'articles': [changed]}}))):
+        try:
+            wa.run_fetch('test-job-2', {'username': 'gh_example'})
+        except wa.ProviderError:
+            pass
+        else:
+            assert False, '账号标识不一致时必须拒绝写入'
+    with db.connect() as c:
+        assert c.execute('SELECT title FROM wechat_articles').fetchone()[0] == '真实文章'
+
+
+def test_wechat_article_refresh_pages_and_creation_list(client):
+    first = {'app_msg_id': 2247485270, 'title': '第一篇', 'digest': '第一篇摘要',
+             'url': 'https://mp.weixin.qq.com/s?__biz=known&mid=2247485270',
+             'cover': 'https://mmbiz.qpic.cn/example/640', 'create_time': 1796390915}
+    second = {**first, 'app_msg_id': 2247485269, 'title': '第二篇',
+              'url': 'https://mp.weixin.qq.com/s?__biz=known&mid=2247485269'}
+    requests = []
+    def respond(*args, **kwargs):
+        requests.append(kwargs['json'])
+        data = {'articles': [first], 'next_offset': 'page-two'} if len(requests) == 1 else {'articles': [first, second], 'next_offset': ''}
+        return Mock(status_code=200, json=Mock(return_value={'code': 200, 'data': data}))
+    with patch.object(wa, 'reserve_call') as reserve, patch.object(wa, 'provider_secret', return_value='test'), \
+         patch.object(wa.httpx, 'post', side_effect=respond):
+        result = wa.run_fetch('paged-job', {'username': 'gh_example'})
+    assert result['saved'] == 2 and result['pages'] == 2 and not result['has_more']
+    assert requests[0]['page_size'] == 20 and 'offset' not in requests[0]
+    assert requests[1]['offset'] == 'page-two' and reserve.call_count == 2
+    response = client.get('/api/wechat/articles?limit=200')
+    assert response.status_code == 200 and len(response.json()['items']) == 2
+    with db.connect() as c:
+        assert c.execute('SELECT COUNT(*) FROM wechat_articles').fetchone()[0] == 2
+
+
+def test_wechat_screenshot_reads_total_not_daily_growth_and_deduplicates(client):
+    with db.connect() as c:
+        c.execute("INSERT INTO accounts(id,platform,nickname) VALUES('wechat-test','wechat','示例公众号')")
+    blocks = [
+        {'text': '示例公众号', 'confidence': 100},
+        {'text': '昨日新增关注(人)', 'confidence': 100},
+        {'text': '0', 'confidence': 100},
+        {'text': '总用户数', 'confidence': 100, 'polygon': [{'X': 98, 'Y': 309}, {'X': 203, 'Y': 309}]},
+        {'text': '1,234 +15', 'confidence': 100, 'polygon': [{'X': 203, 'Y': 309}, {'X': 342, 'Y': 339}]},
+    ]
+    assert wf.extract_total_users(blocks, '示例公众号') == 1234
+    assert wf.extract_total_users([*blocks[:1], {**blocks[3], 'text': '总用户数 1,234 +15'}], '示例公众号') == 1234
+    image = Image.new('RGB', (20, 20), 'white')
+    buffer = BytesIO(); image.save(buffer, format='PNG')
+    with patch.object(providers, 'ocr', return_value={'blocks': blocks}):
+        first = client.post('/api/wechat/fans/screenshot', files={'file': ('home.png', buffer.getvalue(), 'image/png')})
+        second = client.post('/api/wechat/fans/screenshot', files={'file': ('home.png', buffer.getvalue(), 'image/png')})
+    assert first.status_code == 200 and first.json()['fans'] == 1234 and not first.json()['duplicate']
+    assert second.status_code == 200 and second.json()['duplicate']
+    with db.connect() as c:
+        assert c.execute("SELECT count(*) FROM metric_snapshots WHERE account_id='wechat-test'").fetchone()[0] == 1
+    assert next(a for a in client.get('/api/dashboard').json()['accounts'] if a['platform'] == 'wechat')['metrics']['values']['fans'] == 1234
 
 
 def configure_tikhub():

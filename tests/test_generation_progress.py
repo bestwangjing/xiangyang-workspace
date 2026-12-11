@@ -59,3 +59,24 @@ def test_codex_quota_is_checked_before_starting_a_turn():
         with pytest.raises(ProviderError) as caught:
             models.generate_codex({'model_id':None},'test')
     assert caught.value.state=='waiting_quota'
+
+
+def test_codex_model_selection_uses_live_account_default():
+    class Dump:
+        def __init__(self,value):self.value=value
+        def model_dump(self,**kwargs):return self.value
+    class FakeClient:
+        def model_list(self,include_hidden=False):
+            return Dump({'data':[{'id':'old-model','is_default':False},{'id':'live-default','is_default':True}]})
+    assert models.select_codex_model(FakeClient())=='live-default'
+
+
+def test_codex_model_selection_stops_before_turn_when_model_is_unavailable():
+    class Dump:
+        def model_dump(self,**kwargs):return {'data':[{'id':'live-default','is_default':True}]}
+    class FakeClient:
+        def model_list(self,include_hidden=False):return Dump()
+    with pytest.raises(ProviderError) as caught:
+        models.select_codex_model(FakeClient(),'removed-model')
+    assert caught.value.state=='needs_model_selection'
+    assert 'removed-model' in str(caught.value)

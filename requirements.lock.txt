@@ -11,13 +11,18 @@ httpcore==1.0.9
 httpx==0.28.1
 idna==3.20
 iniconfig==2.3.0
-openai-codex==0.154.0
-openai-codex-cli-bin==0.154.0
+# Pin the official SDK files even when a package mirror has not synchronized them.
+openai-codex @ https://files.pythonhosted.org/packages/a4/66/bdadb71a855aebc965f21b721239cf4a265aa7c78cfcd0ab87ae4a44b68e/openai_codex-0.154.0-py3-none-any.whl#sha256=b5f354e1280621d0f5e28313ecf6974d2a98bcf0b088dbe791dc6df5044d2214
+openai-codex-cli-bin @ https://files.pythonhosted.org/packages/a4/e9/6759b73fa101e64bf86363982d810745952057316efe376118678a68a88d/openai_codex_cli_bin-0.154.0-py3-none-win_amd64.whl#sha256=11ba8fbef6f3bafaed39b745a2b0b5648bf00c8d168e241b314d86000d577fcb ; sys_platform == "win32" and platform_machine == "AMD64"
+openai-codex-cli-bin==0.154.0 ; sys_platform != "win32" or platform_machine != "AMD64"
 packaging==26.3
 pillow==12.3.0
 pluggy==1.6.0
 pydantic==2.13.5
-pydantic_core==2.46.5
+# Direct, hash-pinned wheel for the documented Windows x64 / Python 3.11 setup.
+# The full package index can be truncated by some proxies.
+pydantic-core @ https://files.pythonhosted.org/packages/9e/c2/718b9deb4b72453b5d8c7447a3b14cb77bef36917ef5f514e0948a4096a0/pydantic_core-2.46.5-cp311-cp311-win_amd64.whl#sha256=40375c2d05acec10323e45dfe2077ac44bc74659008614af5069034e2cfc781c ; sys_platform == "win32" and platform_machine == "AMD64" and python_version == "3.11"
+pydantic-core==2.46.5 ; sys_platform != "win32" or platform_machine != "AMD64" or python_version != "3.11"
 Pygments==2.21.0
 pytest==9.1.1
 python-multipart==0.0.32

@@ -1,57 +1,31 @@
 import {chromium} from 'playwright';
 import fs from 'node:fs/promises';
 
-const OUT='docs/screenshots';
-await fs.mkdir(OUT,{recursive:true});
+const base=process.env.XIANGYANG_SCREENSHOT_URL;
+if(!base)throw new Error('请将 XIANGYANG_SCREENSHOT_URL 指向独立的空数据库实例。');
 const browser=await chromium.launch({channel:'msedge',headless:true});
-const page=await browser.newPage({viewport:{width:1440,height:960},deviceScaleFactor:1.5});
-const base='http://127.0.0.1:8766/#';
-const shot=async(name,{full=true}={})=>{await page.screenshot({path:`${OUT}/${name}.png`,fullPage:full});console.log('saved',name)};
-
-await page.goto(base+'home');
-await page.waitForSelector('.account-grid',{timeout:15000});
-await page.waitForTimeout(1800);
-await shot('home');
-
-await page.goto(base+'creation');
-await page.waitForTimeout(1800);
-await shot('creation');
-
-const openModal=async(buttonName,screenshotName,expand=false)=>{
-  const btn=page.locator('button',{hasText:buttonName}).first();
-  await btn.click();
-  await page.waitForTimeout(2200);
-  if(expand){
-    await page.evaluate(()=>{
-      const modal=document.querySelector('.modal');
-      if(modal){
-        modal.style.maxHeight='none';
-        const body=modal.querySelector('.modal-body');
-        if(body)body.style.overflow='visible';
-      }
-    });
-    await page.waitForTimeout(400);
+try{
+  const context=await browser.newContext({viewport:{width:1440,height:940}});
+  await context.request.get(base+'/api/session');
+  const load=async path=>{
+    const response=await context.request.get(base+'/api'+path);
+    if(!response.ok())throw new Error('截图实例读取失败：'+path);
+    return response.json();
+  };
+  const [profile,dashboard,posts,articles,insights]=await Promise.all([
+    load('/profile'),load('/dashboard'),load('/publications'),load('/wechat/articles'),load('/wechat/manage/insights')
+  ]);
+  if(profile.profile_version!==1||profile.wechat_account||Object.values(profile.homepages).some(Boolean)||
+     dashboard.accounts.some(account=>account.metrics?.observed_at)||posts.length||articles.items.length||insights.length)
+    throw new Error('截图实例含有用户数据，请改用全新数据目录。');
+  const out='docs/screenshots';
+  await fs.mkdir(out,{recursive:true});
+  const page=await context.newPage();
+  for(const [route,file,heading] of [['home','home.png','工作概览'],['wechat-management','wechat-management.png','公众号管理']]){
+    await page.goto(base+'/#'+route);
+    await page.getByRole('heading',{name:heading,exact:true}).waitFor();
+    if(route==='wechat-management')await page.getByText('尚无觉察记录。',{exact:false}).waitFor();
+    await page.screenshot({path:out+'/'+file});
+    console.log('saved '+file);
   }
-  await shot(screenshotName,{full:expand});
-  await page.evaluate(()=>{const b=document.querySelector('.modal [aria-label="关闭"]');if(b)b.click()});
-  await page.locator('.overlay').waitFor({state:'detached',timeout:5000});
-};
-
-await openModal('查看详情','creation-detail',true);
-await openModal('编辑','creation-metrics');
-await openModal('更新数据','update-modal');
-
-await page.goto(base+'post-reviews');
-await page.waitForTimeout(1800);
-await shot('post-reviews');
-
-await page.goto(base+'hot-topics');
-await page.waitForTimeout(2000);
-await shot('hot-topics');
-
-await page.goto(base+'profile');
-await page.waitForTimeout(1500);
-await shot('profile');
-
-await browser.close();
-console.log('done');
+} finally { await browser.close(); }

@@ -15,6 +15,9 @@ DEFAULT_SECONDS = {
     'trend_relevance': 120,
     'model_test': 45,
     'screenshot_batch': 180,
+    'wechat_write': 150,
+    'wechat_images': 240,
+    'wechat_send': 45,
 }
 
 

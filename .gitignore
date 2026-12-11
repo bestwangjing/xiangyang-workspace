@@ -18,6 +18,7 @@ dist/
 # Local runtime data & secrets — never commit
 .env
 .env.*
+!.env.example
 .data-root.local
 runtime-logs/
 test-results/
@@ -26,6 +27,17 @@ test-results/
 *.sqlite
 *.sqlite3
 *.log
+*.pem
+*.key
+*.pfx
+*.p12
+*.sqlite-wal
+*.sqlite-shm
+*.db-wal
+*.db-shm
+.obsidian-sync-*/
+vault-export/
+playwright-report/
 
 # Machine-local tooling
 .openai/
@@ -40,3 +52,9 @@ design/
 /*.md
 !README.md
 !INSTALL-PROMPT.md
+/frontend/wechat-articles-cache.ts
+
+# Public documentation screenshots are captured on a fresh, empty instance.
+docs/screenshots/*
+!docs/screenshots/home.png
+!docs/screenshots/wechat-management.png

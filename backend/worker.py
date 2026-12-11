@@ -1,13 +1,16 @@
 import threading
+from contextlib import nullcontext
 from . import db,sync,job_progress
 
-GENERATIONS=('review','plan','topics','experience','model_test','trend_relevance','screenshot_batch')
+GENERATIONS=db.MODEL_JOB_TYPES
+MODEL_MARKS=','.join('?' for _ in GENERATIONS)
 
-def enqueue(kind,payload,key=None,exclusive=False):
+def enqueue(kind,payload,key=None,exclusive=False,connection=None):
     payload={k:v for k,v in payload.items() if k!='idempotency_key'}
     key=key or db.uid(); hashed=sync.digest(payload)
-    with db.connect() as c:
-        c.execute('BEGIN IMMEDIATE')
+    with (db.connect() if connection is None else nullcontext(connection)) as c:
+        if connection is None:
+            c.execute('BEGIN IMMEDIATE')
         if exclusive:
             running=db.one(c,"SELECT id,state FROM jobs WHERE type=? AND state IN ('queued','running','waiting_auth','waiting_quota','recovery_required') ORDER BY created_at DESC LIMIT 1",(kind,))
             if running:return dict(**running,busy=True)
@@ -37,12 +40,22 @@ class Worker:
                 with db.connect() as c:
                     c.execute('BEGIN IMMEDIATE')
                     c.execute("UPDATE jobs SET state='queued',next_retry_at=NULL WHERE state='waiting_quota' AND next_retry_at IS NOT NULL AND next_retry_at<=? AND attempts<4 AND config_version_id=(SELECT config_version_id FROM active_model WHERE id=1)",(db.now(),))
-                    locked=c.execute("SELECT 1 FROM jobs WHERE state IN ('running','recovery_required','cancelling') AND type IN ('review','plan','topics','experience','model_test','trend_relevance','screenshot_batch')").fetchone()
-                    job=db.one(c,"SELECT * FROM jobs WHERE state='queued' AND (?=0 OR type NOT IN ('review','plan','topics','experience','model_test','trend_relevance','screenshot_batch')) ORDER BY created_at LIMIT 1",(1 if locked else 0,))
+                    c.execute("UPDATE jobs SET state='queued',next_retry_at=NULL WHERE type='wechat_send' AND state='waiting_auth' AND next_retry_at<=?",(db.now(),))
+                    recovery=db.one(c,"""SELECT j.id FROM jobs j WHERE j.state='recovery_required'
+                        AND (j.next_retry_at IS NULL OR j.next_retry_at<=?)
+                        AND (json_extract(j.result,'$.remote_thread_id') IS NOT NULL OR EXISTS(
+                            SELECT 1 FROM job_model_calls m WHERE m.job_id=j.id AND m.state IN ('started','recovery_required')))
+                        ORDER BY j.updated_at LIMIT 1""",(db.now(),))
+                if recovery:
+                    from .models import reconcile_recovery_job
+                    reconcile_recovery_job(recovery['id']);continue
+                with db.connect() as c:
+                    c.execute('BEGIN IMMEDIATE')
+                    locked=c.execute(f"SELECT 1 FROM jobs WHERE state IN ('running','recovery_required','cancelling') AND type IN ({MODEL_MARKS})",GENERATIONS).fetchone()
+                    job=db.one(c,f"SELECT * FROM jobs WHERE state='queued' AND (?=0 OR type NOT IN ({MODEL_MARKS})) ORDER BY created_at LIMIT 1",(1 if locked else 0,*GENERATIONS))
                     if not job: continue
                     if job['type'] in GENERATIONS:
-                        unresolved=c.execute("SELECT 1 FROM jobs WHERE state IN ('running','recovery_required','cancelling') AND type IN ('review','plan','topics','experience','model_test','trend_relevance','screenshot_batch')").fetchone()
-                        if unresolved: continue
+                        if locked: continue
                         active=db.one(c,'SELECT * FROM active_model')
                         if active['config_version_id']!=job['config_version_id']:
                             c.execute("UPDATE jobs SET state='needs_model_selection' WHERE id=?",(job['id'],)); continue
@@ -74,11 +87,19 @@ class Worker:
                     elif job['type']=='homepage_fetch':
                         from .homepage_metrics import run_homepage_fetch
                         result=run_homepage_fetch(job['id'],payload)
+                    elif job['type']=='wechat_articles_fetch':
+                        from .wechat_articles import run_fetch
+                        result=run_fetch(job['id'],payload)
+                    elif job['type'] in ('wechat_write','wechat_images','wechat_send'):
+                        from .wechat_management import run_job
+                        result=run_job(job['id'],job['type'],payload)
                     elif job['type'] in GENERATIONS:
                         from .reports import generate
                         result=generate(job['id'],job['type'],payload)
                     else: raise ValueError('未知任务类型')
-                    state='partial' if (job['type']=='screenshot_batch' and result.get('attention',0)) or (job['type'] in ('hot_topics','homepage_fetch','posts_fetch') and result.get('errors')) else 'completed'; error=None; retry_at=None
+                    state='partial' if (job['type']=='screenshot_batch' and result.get('attention',0)) or (job['type'] in ('hot_topics','homepage_fetch','posts_fetch','wechat_images') and result.get('errors')) or (job['type']=='wechat_articles_fetch' and result.get('has_more')) else 'completed'; error=None; retry_at=None
+                    if state=='partial' and job['type']=='wechat_images':
+                        error='；'.join(result['errors'])
                 except Exception as exc:
                     result=None
                     # Provider implementations supply safe user-facing error messages only.
